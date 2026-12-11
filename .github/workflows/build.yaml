@@ -26,6 +26,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          # the gate asks whether this version is already a tag
+          fetch-depth: 0
+          fetch-tags: true
 
       # ── Version aus CMakeLists.txt auslesen ───────────────────────
       - name: Extract version
@@ -59,8 +62,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.version.outputs.version }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG already exists, nothing to do" >> "$GITHUB_STEP_SUMMARY"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG is already a tag, nothing to do" >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG already has a release, nothing to do" >> "$GITHUB_STEP_SUMMARY"
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "$TAG is new, building it" >> "$GITHUB_STEP_SUMMARY"

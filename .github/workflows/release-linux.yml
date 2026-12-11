@@ -58,6 +58,9 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
+          # the gate asks whether this version is already a tag
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Extract version
         id: version
@@ -83,6 +86,10 @@ jobs:
       # A manual run always builds, a tag push always builds, and a branch push
       # only builds when the version in CMakeLists.txt has no release yet. That
       # last rule is what keeps an ordinary push from paying for a depends build.
+      #
+      # The check looks at tags as well as releases. `v4.0.6` is already a tag on
+      # upstream's commit, and a release alone would not catch that: the build
+      # would publish fork-main binaries under a tag that points at other code.
       - name: Decide whether to build
         id: gate
         env:
@@ -99,8 +106,11 @@ jobs:
             tag="$INPUT_TAG"
           else
             tag="$VERSION"
-            if gh release view "$tag" >/dev/null 2>&1; then
-              echo "$tag already exists, nothing to build"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "$tag is already a tag (points at $(git rev-parse --short "refs/tags/$tag")), not building fork binaries under it"
+              build=false
+            elif gh release view "$tag" >/dev/null 2>&1; then
+              echo "$tag already has a release, nothing to build"
               build=false
             else
               echo "$tag is new, building it"
@@ -132,6 +142,9 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
+          # the gate asks whether this version is already a tag
+          fetch-depth: 0
+          fetch-tags: true
 
       # ── dynamic variant: build against the runner libraries ────────
       - name: Install runtime dependencies

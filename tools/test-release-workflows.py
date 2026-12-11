@@ -55,6 +55,9 @@ def test_linux():
     check("linux: derives the version from CMakeLists", "CLIENT_VERSION_MAJOR" in decide)
     check("linux: has a build gate", "build=false" in decide,
           "an ordinary push must not pay for a depends build")
+    check("linux: the gate also checks tags", "refs/tags/$tag" in decide,
+          "v4.0.6 is already a tag on upstream's commit; a release-only check "
+          "would publish fork binaries under a tag that points at other code")
     check("linux: keeps a pre-release tag manual", "INPUT_TAG" in decide,
           "the manual tag input has to win over the derived one")
 
@@ -85,6 +88,11 @@ def test_windows():
 
     check("windows: has a build gate", "build=false" in text,
           "an ordinary push must not pay for a depends build")
+    check("windows: the gate also checks tags", 'refs/tags/$TAG' in text,
+          "v4.0.6 is already a tag on upstream's commit; a release-only check "
+          "would publish fork binaries under a tag that points at other code")
+    check("windows: the checkout fetches tags", "fetch-tags: true" in text,
+          "the tag check needs the tag refs in the runner's clone")
     check("windows: builds through the mingw depends toolchain",
           "x86_64-w64-mingw32" in text)
     check("windows: writes an NSIS installer", "NSIS" in text)
