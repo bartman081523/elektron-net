@@ -4,6 +4,14 @@
 # static  - built through depends, no shared libraries, runs on any x86_64 Linux
 # dynamic - built against the runner's libraries, quick, needs libevent/sqlite
 #
+# Three ways in:
+#
+#   push of a v* tag            the tag is the version, for a deliberate release
+#   push to the default branch  releases when CMakeLists.txt carries a version
+#                               that has no release yet; an ordinary push costs
+#                               seconds instead of a depends build
+#   manual run                  tag, ref and variant are typed in
+#
 # The upgrade tests also need an old build: dispatch with ref=v4.0.5 and the
 # asset name keeps that version, the app CI picks it up as ELEKTROND_BIN_OLD.
 name: release-linux
@@ -27,26 +35,29 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - fork-main
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build-linux:
+  decide:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+      build: ${{ steps.gate.outputs.build }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cmake ninja-build pkg-config python3 curl bison \
-            libtool autotools-dev automake
 
       - name: Extract version
         id: version
@@ -63,6 +74,64 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Elektron Net ${VERSION}"
+
+      # Cheap and first: a broken release contract must fail before anything is
+      # installed or built.
+      - name: Release workflow contract
+        run: python3 -I tools/test-release-workflows.py
+
+      # A manual run always builds, a tag push always builds, and a branch push
+      # only builds when the version in CMakeLists.txt has no release yet. That
+      # last rule is what keeps an ordinary push from paying for a depends build.
+      - name: Decide whether to build
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          build=true
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ -n $INPUT_TAG ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$VERSION"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "$tag already exists, nothing to build"
+              build=false
+            else
+              echo "$tag is new, building it"
+            fi
+          fi
+          {
+            echo "build=$build"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### release-linux"
+            echo
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Version | \`$VERSION\` |"
+            echo "| Tag | \`$tag\` |"
+            echo "| Build | \`$build\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.decide.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          submodules: recursive
 
       # ── dynamic variant: build against the runner libraries ────────
       - name: Install runtime dependencies
@@ -107,7 +176,7 @@ jobs:
 
       - name: Package
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.decide.outputs.version }}"
           SUFFIX=""
           if [ "${{ inputs.variant }}" != "dynamic" ]; then SUFFIX="-static"; fi
           NAME="elektron-net-linux-${VERSION}-x86_64${SUFFIX}"
@@ -120,23 +189,28 @@ jobs:
           done
           ./dist/$NAME/elektrond --version
           tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS.txt)
           ls -la dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: elektron-net-linux-${{ steps.version.outputs.version }}-${{ inputs.variant || 'tag' }}
+          name: elektron-net-linux-${{ needs.decide.outputs.version }}-${{ inputs.variant || 'tag' }}
           path: dist/elektron-net-linux-*-x86_64*.tar.gz
           if-no-files-found: error
 
+      # The app integration tests download this asset, so it has to stay a
+      # pre-release: a plain release would show up as "latest" for users.
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: ${{ inputs.tag || github.ref_name }}
-          prerelease: true
-          overwrite_files: true
-          files: dist/elektron-net-linux-*-x86_64*.tar.gz
-          fail_on_unmatched_files: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "$TAG" --prerelease \
+              --notes "Linux node build from \`$GITHUB_SHA\`."
+          fi

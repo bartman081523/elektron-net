@@ -1,10 +1,17 @@
 # .github/workflows/build.yaml
+# Windows installer and portable zip.
+#
+# Runs on a v* tag, and on a push to the default branch when the version in
+# CMakeLists.txt has no release yet, so the automatic path does not rebuild an
+# installer for every commit. See release-linux.yml for the Linux half.
 name: Build Windows Installer
 
 on:
   push:
     tags:
       - 'v*'
+    branches:
+      - fork-main
   workflow_dispatch:
 
 permissions:
@@ -19,6 +26,46 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      # ── Version aus CMakeLists.txt auslesen ───────────────────────
+      - name: Extract version
+        id: version
+        run: |
+          MAJOR=$(grep -m1 'set(CLIENT_VERSION_MAJOR' CMakeLists.txt | grep -o '[0-9]*')
+          MINOR=$(grep -m1 'set(CLIENT_VERSION_MINOR' CMakeLists.txt | grep -o '[0-9]*')
+          BUILD=$(grep -m1 'set(CLIENT_VERSION_BUILD' CMakeLists.txt | grep -o '[0-9]*')
+          RC=$(grep -m1 'set(CLIENT_VERSION_RC' CMakeLists.txt | grep -o '[0-9]*')
+          IS_RELEASE=$(grep -m1 'set(CLIENT_VERSION_IS_RELEASE' CMakeLists.txt | grep -o 'true\|false')
+          if [ "$IS_RELEASE" = "false" ] && [ "$RC" != "0" ]; then
+            VERSION="v${MAJOR}.${MINOR}.${BUILD}-rc${RC}"
+          else
+            VERSION="v${MAJOR}.${MINOR}.${BUILD}"
+          fi
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "Elektron Net ${VERSION}"
+
+      # Cheap and first: a broken release contract must fail before anything is
+      # installed or built.
+      - name: Release workflow contract
+        run: python3 -I tools/test-release-workflows.py
+
+      # A branch push only builds when this version has no release yet, so an
+      # ordinary commit does not pay for a depends build.
+      - name: Decide whether this version needs a build
+        id: gate
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG already exists, nothing to do" >> "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$TAG is new, building it" >> "$GITHUB_STEP_SUMMARY"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # ── Abhängigkeiten ────────────────────────────────────────────
       - name: Install build dependencies
@@ -40,25 +87,9 @@ jobs:
             x86_64-w64-mingw32-g++ \
             /usr/bin/x86_64-w64-mingw32-g++-posix
 
-      # ── Version aus CMakeLists.txt auslesen ───────────────────────
-      - name: Extract version
-        id: version
-        run: |
-          MAJOR=$(grep -m1 'set(CLIENT_VERSION_MAJOR' CMakeLists.txt | grep -o '[0-9]*')
-          MINOR=$(grep -m1 'set(CLIENT_VERSION_MINOR' CMakeLists.txt | grep -o '[0-9]*')
-          BUILD=$(grep -m1 'set(CLIENT_VERSION_BUILD' CMakeLists.txt | grep -o '[0-9]*')
-          RC=$(grep -m1 'set(CLIENT_VERSION_RC' CMakeLists.txt | grep -o '[0-9]*')
-          IS_RELEASE=$(grep -m1 'set(CLIENT_VERSION_IS_RELEASE' CMakeLists.txt | grep -o 'true\|false')
-          if [ "$IS_RELEASE" = "false" ] && [ "$RC" != "0" ]; then
-            VERSION="v${MAJOR}.${MINOR}.${BUILD}-rc${RC}"
-          else
-            VERSION="v${MAJOR}.${MINOR}.${BUILD}"
-          fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "Elektron Net ${VERSION}"
-
       # ── depends system (cross-compile toolchain) ──────────────────
       - name: Cache depends
+        if: steps.gate.outputs.build != 'false'
         uses: actions/cache@v4
         with:
           path: depends/built
@@ -66,6 +97,7 @@ jobs:
           restore-keys: depends-win64-
 
       - name: Fix depends script permissions
+        if: steps.gate.outputs.build != 'false'
         run: |
           cd depends
           chmod +x config.guess config.sub gen_id
@@ -73,12 +105,14 @@ jobs:
           find . -maxdepth 2 -type f \( -name 'config.guess' -o -name 'config.sub' -o -name 'gen_id' \) -exec chmod +x {} +
 
       - name: Build depends
+        if: steps.gate.outputs.build != 'false'
         run: |
           cd depends
           make HOST=x86_64-w64-mingw32 -j$(nproc)
 
       # ── Elektron Net kompilieren ───────────────────────────────────
       - name: Configure (CMake)
+        if: steps.gate.outputs.build != 'false'
         run: |
           cmake -B build \
             --toolchain depends/x86_64-w64-mingw32/toolchain.cmake \
@@ -87,11 +121,13 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
+        if: steps.gate.outputs.build != 'false'
         run: |
           cmake --build build -j$(nproc) --config Release
 
       # ── Installer-Verzeichnis vorbereiten ─────────────────────────
       - name: Prepare installer staging
+        if: steps.gate.outputs.build != 'false'
         run: |
           cmake --install build \
             --prefix staging \
@@ -99,11 +135,13 @@ jobs:
 
       # ── NSIS Installer erstellen ───────────────────────────────────
       - name: Build NSIS installer
+        if: steps.gate.outputs.build != 'false'
         run: |
           cmake --build build --target deploy
 
       # ── Installer umbenennen ──────────────────────────────────────
       - name: Rename installer
+        if: steps.gate.outputs.build != 'false'
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           SETUP=$(find build -name "*setup*.exe" | head -1)
@@ -118,6 +156,7 @@ jobs:
 
       # ── Portable-ZIP erstellen ────────────────────────────────────
       - name: Build portable zip
+        if: steps.gate.outputs.build != 'false'
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           PORTABLE_DIR="portable/Elektron Net"
@@ -130,6 +169,7 @@ jobs:
 
       # ── Artefakte hochladen ───────────────────────────────────────
       - name: Upload installer
+        if: steps.gate.outputs.build != 'false'
         uses: actions/upload-artifact@v4
         with:
           name: elektron-net-windows-${{ steps.version.outputs.version }}_setup
@@ -138,13 +178,16 @@ jobs:
             elektron-net-windows-*_portable.zip
           if-no-files-found: warn
 
-      # ── Release-Asset anhängen (nur bei Tag) ─────────────────────
+      # Attach on a tag and on the automatic default-branch path, but not when
+      # the gate said this version is already out.
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.gate.outputs.build != 'false'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.version }}
           name: "Elektron Net ${{ steps.version.outputs.version }}"
           prerelease: ${{ contains(steps.version.outputs.version, '-rc') }}
+          overwrite_files: true
           files: |
             build/**/elektron-net-windows-*_setup.exe
             elektron-net-windows-*_portable.zip
