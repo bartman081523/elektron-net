@@ -173,6 +173,24 @@ jobs:
           cd ..
           ls -la "elektron-net-windows-${VERSION}_portable.zip"
 
+      # ── Prüfsummen ────────────────────────────────────────────────
+      # Own file name: release-linux.yml writes SHA256SUMS.txt for the Linux
+      # assets, and both workflows attach to the same release. Sharing the name
+      # meant the last one to finish replaced the other platform's checksums
+      # (`overwrite_files: true`), so the published file listed only half of the
+      # release. tools/test-release-workflows.py guards the two names.
+      - name: Write checksums
+        if: steps.gate.outputs.build != 'false'
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          mkdir -p dist
+          # flat names: the installer sits somewhere under build/, the zip at the root
+          find build -name "elektron-net-windows-*_setup.exe" -exec cp {} dist/ \;
+          cp "elektron-net-windows-${VERSION}_portable.zip" dist/
+          (cd dist && sha256sum ./*.exe ./*.zip > SHA256SUMS-windows.txt)
+          cat dist/SHA256SUMS-windows.txt
+
       # ── Artefakte hochladen ───────────────────────────────────────
       - name: Upload installer
         if: steps.gate.outputs.build != 'false'
@@ -182,6 +200,7 @@ jobs:
           path: |
             build/**/elektron-net-windows-*_setup.exe
             elektron-net-windows-*_portable.zip
+            dist/SHA256SUMS-windows.txt
           if-no-files-found: warn
 
       # Attach on a tag and on the automatic default-branch path, but not when
@@ -197,5 +216,6 @@ jobs:
           files: |
             build/**/elektron-net-windows-*_setup.exe
             elektron-net-windows-*_portable.zip
+            dist/SHA256SUMS-windows.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

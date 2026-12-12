@@ -101,6 +101,24 @@ def test_windows():
     check("windows: sets an explicit tag", "tag_name:" in text,
           "the automatic path has no tag ref to fall back to")
 
+    # Both workflows attach to the same release. A shared checksum file name plus
+    # `overwrite_files: true` means the last platform to finish deletes the other
+    # platform's checksums, and the published file then covers half the release.
+    linux = (WORKFLOWS / "release-linux.yml").read_text()
+    check("windows: writes checksums", "SHA256SUMS-windows" in text,
+          "the Windows assets need their own checksum file")
+    check("windows: uploads its checksum file",
+          "SHA256SUMS-windows.txt" in text.split("Create GitHub Release")[-1],
+          "a checksum file that is not attached is not published")
+    check("windows: does not overwrite the Linux checksums",
+          "SHA256SUMS.txt" not in "\n".join(
+              line for line in text.splitlines() if not line.lstrip().startswith("#")
+          ).replace("SHA256SUMS-windows.txt", ""),
+          "release-linux.yml owns SHA256SUMS.txt; a second file with that name "
+          "replaces the Linux sums via overwrite_files")
+    check("linux: keeps the shared checksum name", "SHA256SUMS.txt" in linux,
+          "the apps fetch this file by name")
+
     # The gate has to run before the expensive steps, otherwise it saves nothing.
     order = [
         ("gate", text.find("Decide whether this version needs a build")),
