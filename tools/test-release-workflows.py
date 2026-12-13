@@ -101,6 +101,17 @@ def test_windows():
     check("windows: sets an explicit tag", "tag_name:" in text,
           "the automatic path has no tag ref to fall back to")
 
+    # A manual dispatch skips the gate, so without a guard it publishes
+    # unconditionally. That is how a throwaway test run would put half a
+    # release on the project page.
+    check("windows: a manual dispatch can be a dry run", "dry_run" in on_block,
+          "workflow_dispatch has to offer a way not to publish")
+    release_if = block(text, "- name: Create GitHub Release", "env:")
+    check("windows: a dry run does not publish", "inputs.dry_run" in release_if,
+          "a dispatch would otherwise publish without asking")
+    check("windows: the dry run defaults to on", "default: true" in on_block,
+          "the safe value has to be the default")
+
     # Both workflows attach to the same release. A shared checksum file name plus
     # `overwrite_files: true` means the last platform to finish deletes the other
     # platform's checksums, and the published file then covers half the release.

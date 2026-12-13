@@ -13,6 +13,12 @@ on:
     branches:
       - fork-main
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and upload artifacts, but do not publish a release'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -204,9 +210,13 @@ jobs:
           if-no-files-found: warn
 
       # Attach on a tag and on the automatic default-branch path, but not when
-      # the gate said this version is already out.
+      # the gate said this version is already out. A manual dispatch defaults to
+      # dry_run: it exists to try the build out, and without the gate an
+      # unconditional publish would put half a release on the project page.
       - name: Create GitHub Release
-        if: steps.gate.outputs.build != 'false'
+        if: |
+          steps.gate.outputs.build != 'false' &&
+          !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.version }}
