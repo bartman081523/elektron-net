@@ -15,6 +15,8 @@ Run with:  python3 -I tools/test-release-workflows.py
 import pathlib
 import sys
 
+import yaml
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 
@@ -140,6 +142,20 @@ def test_windows():
     positions = [pos for _, pos in order if pos >= 0]
     check("windows: the gate runs before the build", positions == sorted(positions),
           "a late gate still installs packages and builds depends")
+
+    # Measured on run 49070578458: the gate said build=false, every build step
+    # was skipped, but 'Install build dependencies' still ran apt-get. A step
+    # without the guard costs minutes on every ordinary push.
+    steps = yaml.safe_load(text)["jobs"]["build-windows"]["steps"]
+    gate_guarded = {"Install build dependencies", "Cache depends",
+                    "Build depends", "Configure (CMake)", "Build",
+                    "Write checksums", "Upload installer"}
+    unguarded = [
+        s.get("name") for s in steps
+        if s.get("name") in gate_guarded and "steps.gate.outputs.build" not in (s.get("if") or "")
+    ]
+    check("windows: every expensive step honours the gate", not unguarded,
+          f"unguarded: {unguarded}")
 
 
 def main():

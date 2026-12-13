@@ -81,6 +81,7 @@ jobs:
 
       # ── Abhängigkeiten ────────────────────────────────────────────
       - name: Install build dependencies
+        if: steps.gate.outputs.build != 'false'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
