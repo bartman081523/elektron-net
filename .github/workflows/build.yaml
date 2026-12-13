@@ -195,8 +195,18 @@ jobs:
           # flat names: the installer sits somewhere under build/, the zip at the root
           find build -name "elektron-net-windows-*_setup.exe" -exec cp {} dist/ \;
           cp "elektron-net-windows-${VERSION}_portable.zip" dist/
-          (cd dist && sha256sum ./*.exe ./*.zip > SHA256SUMS-windows.txt)
-          cat dist/SHA256SUMS-windows.txt
+          # nullglob: a missing installer must not abort the run after the build.
+          # 'Rename installer' above tolerates its absence on purpose, so this
+          # step sums whatever exists and fails only when nothing does.
+          cd dist
+          shopt -s nullglob
+          files=(./*.exe ./*.zip)
+          if (( ${#files[@]} == 0 )); then
+            echo "no Windows assets to checksum" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS-windows.txt
+          cat SHA256SUMS-windows.txt
 
       # ── Artefakte hochladen ───────────────────────────────────────
       - name: Upload installer

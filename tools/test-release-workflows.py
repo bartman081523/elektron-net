@@ -123,8 +123,24 @@ def test_windows():
     check("windows: uploads its checksum file",
           "SHA256SUMS-windows.txt" in text.split("Create GitHub Release")[-1],
           "a checksum file that is not attached is not published")
-    check("windows: does not overwrite the Linux checksums",
-          "SHA256SUMS.txt" not in "\n".join(
+    # Measured locally: 'sha256sum ./*.exe ./*.zip' aborts with
+    # "No such file or directory" when the installer is missing, and
+    # 'Rename installer' tolerates a missing installer on purpose. The failure
+    # would land after the whole depends build.
+    checksums = block(text, "- name: Write checksums", "- name: Upload installer")
+    # Against the code only: the comment above mentions nullglob, which would
+    # make the check pass even after the shopt line is gone.
+    checksum_code = "\n".join(
+        line for line in checksums.splitlines() if not line.lstrip().startswith("#")
+    )
+    check("windows: a missing installer does not abort the checksums",
+          "shopt -s nullglob" in checksum_code,
+          "sha256sum on a glob that matches nothing exits non-zero")
+    check("windows: no assets at all is still an error",
+          "exit 1" in checksum_code,
+          "an empty checksum file would be published silently")
+
+    check("windows: does not overwrite the Linux checksums",          "SHA256SUMS.txt" not in "\n".join(
               line for line in text.splitlines() if not line.lstrip().startswith("#")
           ).replace("SHA256SUMS-windows.txt", ""),
           "release-linux.yml owns SHA256SUMS.txt; a second file with that name "
