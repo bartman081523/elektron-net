@@ -115,6 +115,7 @@ BASE_SCRIPTS = [
     'feature_maxuploadtarget.py',
     'feature_assumeutxo.py',
     'feature_snapshot_stale_own_file.py',
+    'feature_snapshot_advertisement.py',
     'mempool_updatefromblock.py',
     'mempool_persist.py',
     # vv Tests less than 60s vv
