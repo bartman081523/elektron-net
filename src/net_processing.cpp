@@ -1082,6 +1082,7 @@ private:
 
     /** Elektron Net: hash of the checkpoint we are currently trying to bootstrap from */
     uint256 m_snapshot_bootstrap_target GUARDED_BY(m_snapshot_download_mutex);
+    int m_snapshot_bootstrap_height GUARDED_BY(m_snapshot_download_mutex){0};
     /** Elektron Net: rate limiter for snapshot bootstrap requests */
     NodeClock::time_point m_last_snapshot_request GUARDED_BY(cs_main);
 
@@ -2216,6 +2217,7 @@ void PeerManagerImpl::MaybeRequestSnapshot()
                 // MaybeRequestSnapshot re-requests it below.
                 LogDebug(BCLog::NET, "Erasing completed snapshot download tracker for %s\n",
                          it->first.ToString());
+                m_snapshot_peers.erase(it->first);
                 it = m_snapshot_downloads.erase(it);
                 continue;
             }
@@ -2227,6 +2229,7 @@ void PeerManagerImpl::MaybeRequestSnapshot()
                 LogWarning("[snapshot] Download for %s exceeded 6 h total, discarding.\n",
                            it->first.ToString());
                 try { fs::remove(it->second.temp_path); } catch (const fs::filesystem_error&) {}
+                m_snapshot_peers.erase(it->first);
                 it = m_snapshot_downloads.erase(it);
                 continue;
             }
@@ -2234,6 +2237,7 @@ void PeerManagerImpl::MaybeRequestSnapshot()
                 LogWarning("[snapshot] Download for %s stalled (>30 min no progress), discarding and retrying.\n",
                            it->first.ToString());
                 try { fs::remove(it->second.temp_path); } catch (const fs::filesystem_error&) {}
+                m_snapshot_peers.erase(it->first);
                 it = m_snapshot_downloads.erase(it);
                 continue;
             }
@@ -2316,6 +2320,15 @@ void PeerManagerImpl::MaybeRequestSnapshot()
                 existing_height, target_height);
     }
 
+    // Record the exact checkpoint selected under cs_main before broadcasting.
+    // The advertisement handler validates the hash and height together under
+    // the download mutex, without needing cs_main during filesystem I/O.
+    {
+        LOCK(m_snapshot_download_mutex);
+        m_snapshot_bootstrap_target = checkpoint_hash;
+        m_snapshot_bootstrap_height = target_height;
+    }
+
     // Broadcast GETUTXOSNAPSHOT to peers that advertise NODE_SNAPSHOT.
     // Fallback to all outbound peers if no snapshot-capable peers are connected.
     bool sent_to_snapshot_peer = false;
@@ -2337,13 +2350,6 @@ void PeerManagerImpl::MaybeRequestSnapshot()
     }
 
     m_last_snapshot_request = now;
-    {
-        // Publish the requested checkpoint under the download lock, so the
-        // advertisement handler can compare and initialize atomically without
-        // acquiring cs_main while holding m_snapshot_download_mutex.
-        LOCK(m_snapshot_download_mutex);
-        m_snapshot_bootstrap_target = checkpoint_hash;
-    }
 }
 
 void PeerManagerImpl::ResyncHeadersAfterRecovery()
@@ -5484,32 +5490,31 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             || m_chainman.HasSustainedInvalidChainWithMoreWork()
             || m_chainman.HasFallenBehindPruneHorizon(););
 
-        // Elektron Net: track that this peer has the snapshot
+        // Reject invalid metadata and unsolicited advertisements before making
+        // any per-checkpoint state. Only the exact checkpoint selected by this
+        // node (including its locally known height) may create a download.
+        static constexpr uint64_t MAX_SNAPSHOT_FILE_SIZE = uint64_t{64} << 30; // 64 GiB
+        if (!needs_snapshot || file_size == 0 || file_size > MAX_SNAPSHOT_FILE_SIZE || utxo_hash.IsNull()) {
+            LogDebug(BCLog::NET, "Ignoring utxosnapshot from peer=%d: invalid size/hash or snapshot not needed\n", pfrom.GetId());
+            return;
+        }
         {
             LOCK(m_snapshot_download_mutex);
-            m_snapshot_peers[checkpoint_hash].insert(pfrom.GetId());
-            // Elektron Net: only initialize download state for the checkpoint this
-            // node itself requested. MaybeRequestSnapshot() sets
-            // m_snapshot_bootstrap_target and only sends GETUTXOSNAPSHOT while the
-            // node actually needs a snapshot (IBD / stuck on invalid chain / behind
-            // the prune horizon). Without this gate a single unsolicited peer
-            // message would create download state, which in turn suppresses
-            // historical block download (see snapshot_download_active), and any
-            // peer could keep the victim in that state indefinitely by trickling
-            // chunks. The peer stays in m_snapshot_peers either way, so the chunk
-            // request loop can still use it for a genuine download.
-            const bool accept = needs_snapshot && !m_snapshot_bootstrap_target.IsNull()
-                && checkpoint_hash == m_snapshot_bootstrap_target;
-            if (accept && !m_snapshot_downloads.count(checkpoint_hash)) {
-                // Elektron Net: sanity-cap the peer-supplied size. This is a
-                // generous ceiling far above any realistic snapshot for this
-                // chain; it bounds disk exhaustion from bogus advertised sizes.
-                static constexpr uint64_t MAX_SNAPSHOT_FILE_SIZE = uint64_t{64} << 30; // 64 GiB
-                if (file_size > MAX_SNAPSHOT_FILE_SIZE) {
-                    LogDebug(BCLog::NET, "Ignoring utxosnapshot from peer=%d: advertised size %llu exceeds cap\n",
-                             pfrom.GetId(), file_size);
+            if (m_snapshot_bootstrap_target.IsNull() || checkpoint_hash != m_snapshot_bootstrap_target ||
+                checkpoint_height != m_snapshot_bootstrap_height) {
+                LogDebug(BCLog::NET, "Ignoring utxosnapshot from peer=%d: not the requested checkpoint\n", pfrom.GetId());
+                return;
+            }
+            const auto existing = m_snapshot_downloads.find(checkpoint_hash);
+            if (existing != m_snapshot_downloads.end()) {
+                const auto& dl = existing->second;
+                if (dl.completed || dl.checkpoint_height != checkpoint_height ||
+                    dl.file_size != file_size || dl.utxo_hash != utxo_hash) {
+                    LogDebug(BCLog::NET, "Ignoring utxosnapshot from peer=%d: conflicting metadata\n", pfrom.GetId());
                     return;
                 }
+                m_snapshot_peers[checkpoint_hash].insert(pfrom.GetId());
+            } else {
                 const fs::path snapshot_dir = m_chainman.m_options.datadir / "snapshots";
                 const fs::path final_path = snapshot_dir / fs::u8path(strprintf("%d-%s.dat", checkpoint_height, checkpoint_hash.ToString()));
                 if (!fs::exists(final_path)) {
@@ -5546,6 +5551,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                         if (f) fclose(f);
                     }
                     m_snapshot_downloads[checkpoint_hash] = std::move(dl);
+                    m_snapshot_peers[checkpoint_hash].insert(pfrom.GetId());
                     LogInfo("[snapshot] Initialized download for checkpoint %d (%s)\n",
                             checkpoint_height, checkpoint_hash.ToString());
                 }
@@ -5608,6 +5614,8 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
         {
             LOCK(m_snapshot_download_mutex);
+            const auto peers = m_snapshot_peers.find(checkpoint_hash);
+            if (peers == m_snapshot_peers.end() || !peers->second.count(pfrom.GetId())) return;
             auto it = m_snapshot_downloads.find(checkpoint_hash);
             if (it != m_snapshot_downloads.end()) {
                 it->second.last_request_time.erase(pfrom.GetId());
@@ -5654,7 +5662,10 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                             // what to request. If the rename failed, the sweep in
                             // MaybeRequestSnapshot cleans the entry up and a retry resumes
                             // from the existing temp file.
-                            if (renamed) m_snapshot_downloads.erase(it);
+                            if (renamed) {
+                                m_snapshot_peers.erase(checkpoint_hash);
+                                m_snapshot_downloads.erase(it);
+                            }
                         }
                     }
                 }
