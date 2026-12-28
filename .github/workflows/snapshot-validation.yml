@@ -1,0 +1,84 @@
+name: Snapshot validation (Linux)
+
+on:
+  push:
+    branches:
+      - ci/core-snapshot-validation
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot-validation:
+    name: Debug daemon and snapshot regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LC_ALL: C.UTF-8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkgconf python3 \
+            libevent-dev libboost-dev libsqlite3-dev
+
+      - name: Configure daemon, CLI and unit tests
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_DAEMON=ON -DBUILD_CLI=ON -DBUILD_TESTS=ON \
+            -DBUILD_GUI=OFF -DENABLE_IPC=OFF -DENABLE_WALLET=ON \
+            -DWITH_EMBEDDED_ASMAP=OFF
+
+      - name: Build (including lock-order assertions)
+        run: |
+          cmake --build build --parallel 3
+          test -x build/bin/elektrond
+          test -x build/bin/elektron-cli
+          test -x build/bin/test_elektron
+          build/bin/elektrond --version
+          build/bin/elektron-cli --version
+
+      - name: Snapshot and pruning unit tests
+        run: |
+          build/bin/test_elektron \
+            --run_test=elektron_simulation_tests \
+            --catch_system_error=no --log_level=test_suite
+
+      - name: Snapshot functional regressions
+        run: |
+          python3 build/test/functional/test_runner.py \
+            --jobs=1 --timeout-factor=3 --combinedlogslen=2000 \
+            --resultsfile="$PWD/build/snapshot-results.csv" \
+            feature_snapshot_advertisement.py \
+            feature_snapshot_stale_own_file.py \
+            feature_assumeutxo.py
+
+          # test_runner regards skipped cases as successful. Require each
+          # selected regression to actually execute and pass.
+          python3 - <<'PY'
+          import csv
+          from pathlib import Path
+
+          expected = {
+              "feature_snapshot_advertisement.py",
+              "feature_snapshot_stale_own_file.py",
+              "feature_assumeutxo.py",
+          }
+          with Path("build/snapshot-results.csv").open(newline="") as result_file:
+              rows = list(csv.DictReader(result_file))
+          for name in sorted(expected):
+              statuses = [row["status"] for row in rows if row["test"] == name]
+              if statuses != ["Passed"]:
+                  raise SystemExit(f"Required test {name}: {statuses!r}, expected ['Passed']")
+          print("All required snapshot functional regressions executed and passed.")
+          PY
