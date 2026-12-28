@@ -1,0 +1,71 @@
+name: Wallet and housekeeping validation (Linux)
+
+on:
+  push:
+    branches:
+      - ci/core-wallet-hygiene
+
+permissions:
+  contents: read
+
+jobs:
+  wallet-hygiene-validation:
+    name: Debug daemon, wallet regressions and hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LC_ALL: C.UTF-8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Generated credential-output ignore rules
+        run: |
+          for path in genesis_results.txt mining/genesis_results.txt arbitrary/nested/genesis_results.txt; do
+            git check-ignore -v --no-index "$path"
+          done
+          test -z "$(git ls-files -- genesis_results.txt ':(glob)**/genesis_results.txt')"
+
+      - name: Circular dependency lint
+        run: python3 test/lint/lint-circular-dependencies.py
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkgconf python3 \
+            libevent-dev libboost-dev libsqlite3-dev
+
+      - name: Configure daemon, CLI and wallet unit tests
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_DAEMON=ON -DBUILD_CLI=ON -DBUILD_TESTS=ON \
+            -DBUILD_GUI=OFF -DENABLE_IPC=OFF -DENABLE_WALLET=ON \
+            -DWITH_EMBEDDED_ASMAP=OFF
+
+      - name: Build (including lock-order assertions)
+        run: |
+          cmake --build build --parallel 3
+          test -x build/bin/elektrond
+          test -x build/bin/elektron-cli
+          test -x build/bin/test_elektron
+          build/bin/elektrond --version
+          build/bin/elektron-cli --version
+
+      - name: Stale confirmed wallet state regression
+        run: |
+          build/bin/test_elektron \
+            --run_test=wallet_tests/stale_confirmed_state_orphaned_block \
+            --catch_system_error=no --log_level=test_suite --report_level=detailed
+
+      - name: Complete wallet unit-test suite
+        run: |
+          build/bin/test_elektron \
+            --run_test=wallet_tests \
+            --catch_system_error=no --log_level=test_suite --report_level=detailed
